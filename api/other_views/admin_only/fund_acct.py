@@ -5,7 +5,9 @@ from django.contrib.auth.models import User
 from django.conf import settings
 from django.views.decorators.http import require_POST
 from django.views.decorators.csrf import csrf_exempt
-from django.db import transaction as db_transaction
+from django.db import transaction as db_transaction, IntegrityError
+from django.db.models import F
+from django.db.models.functions import Coalesce
 
 # rest framework imports
 from rest_framework.generics import GenericAPIView, ListAPIView
@@ -20,7 +22,7 @@ from api.other_serializers.admin.fund_account_serializer import FundUserAccountS
 from api.other_serializers.admin.deposit_record_serializers import DepositRecordSerializer
 
 # models
-from api.models import Profile, Wallet, DepositRecord, Transaction
+from api.models import Profile, Wallet, DepositRecord, Transaction, VirtualAccount, ReservedAccount
 
 import json
 from django.http import JsonResponse
@@ -349,53 +351,74 @@ def payment_webhook(request):
             logger.error(f"webhook_data: {webhook_data}")
             return JsonResponse({"message": f"Invalid data format: {e}"}, status=400)
         
-        # Check if the transaction already exists
-        if DepositRecord.objects.filter(reference=transaction_ref).exists():
-            logger.info(f"Transaction {reference} already processed")
+        # One payment = one deposit, however many times BillStack sends it.
+        # The payment reference is the key; older rows may hold the session
+        # reference instead, so every id in the payload is checked.
+        payment_key = str(reference or transaction_ref or wiaxy_ref).strip()
+        known_keys = [str(k).strip() for k in (reference, transaction_ref, wiaxy_ref) if k]
+        if DepositRecord.objects.filter(reference__in=known_keys).exists():
+            logger.info(f"Payment {payment_key} already processed, ignoring repeat webhook")
             return JsonResponse({"message": "Transaction already processed"}, status=200)
         
-        # Find user - now we have email from customer info!
+        # Find the customer. The virtual account that received the money is the
+        # only reliable key, so it is tried first. Name matching is last and only
+        # when exactly one account matches, otherwise money could land in the
+        # wrong wallet when two customers share a name.
         user = None
-        
-        # Method 1: Try to find user by customer email (most reliable)
-        try:
-            user = User.objects.get(email__iexact=customer_email)
-            logger.info(f"Found user by customer email: {user.email}")
-        except User.DoesNotExist:
-            logger.warning(f"User not found by email: {customer_email}")
-        
-        # Method 2: Try to find user by merchant_reference if email fails
+
+        if account_number:
+            virtual = VirtualAccount.objects.filter(account_number=str(account_number).strip()).select_related('profile__user').first()
+            if virtual:
+                user = virtual.profile.user
+                logger.info(f"Found user by virtual account {account_number}: {user.username}")
+            else:
+                reserved = ReservedAccount.objects.filter(
+                    reservedaccountNumber=str(account_number).strip()
+                ).select_related('user').first()
+                if reserved:
+                    user = reserved.user
+                    logger.info(f"Found user by reserved account {account_number}: {user.username}")
+
+        if not user and customer_email:
+            user = User.objects.filter(email__iexact=customer_email).first()
+            if user:
+                logger.info(f"Found user by customer email: {customer_email}")
+
+        if not user and merchant_reference:
+            # merchant_reference looks like 'sna08031234567' or 'sna08031234567-PALMPAY'
+            cleaned = str(merchant_reference).strip()
+            phone = ''.join(ch for ch in cleaned.split('-')[0] if ch.isdigit())
+            if '@' in cleaned:
+                user = User.objects.filter(email__iexact=cleaned).first()
+            if not user:
+                user = User.objects.filter(username__iexact=cleaned).first()
+            if not user and len(phone) >= 10:
+                profile_match = Profile.objects.filter(phone__endswith=phone[-10:]).select_related('user').first()
+                user = profile_match.user if profile_match else None
+            if user:
+                logger.info(f"Found user by merchant reference {merchant_reference}: {user.username}")
+
+        if not user and customer_first_name and customer_last_name:
+            matches = User.objects.filter(first_name__iexact=customer_first_name, last_name__iexact=customer_last_name)[:2]
+            if len(matches) == 1:
+                user = matches[0]
+                logger.info(f"Found user by customer name: {user.username}")
+            elif len(matches) > 1:
+                logger.error(f"Several customers named {customer_first_name} {customer_last_name}; not crediting anyone")
+
         if not user:
-            try:
-                if "@" in merchant_reference:
-                    user = User.objects.get(email__iexact=merchant_reference)
-                else:
-                    user = User.objects.get(username__iexact=merchant_reference)
-                logger.info(f"Found user by merchant_reference: {user.email}")
-            except User.DoesNotExist:
-                pass
-        
-        # Method 3: Try to find user by customer name
-        if not user:
-            try:
-                user = User.objects.filter(
-                    first_name__iexact=customer_first_name,
-                    last_name__iexact=customer_last_name
-                ).first()
-                if user:
-                    logger.info(f"Found user by customer name: {user.email}")
-            except Exception as e:
-                logger.error(f"Error matching by customer name: {e}")
-        
-        if not user:
-            logger.error(f"No user found for customer: {customer_email}, name: {customer_first_name} {customer_last_name}")
+            logger.error(
+                f"No user found. account={account_number} email={customer_email} "
+                f"name={customer_first_name} {customer_last_name} merchant_ref={merchant_reference}"
+            )
             return JsonResponse({
-                "message": "User not found", 
+                "message": "User not found",
+                "account_number": account_number,
                 "customer_email": customer_email,
                 "customer_name": f"{customer_first_name} {customer_last_name}",
-                "merchant_reference": merchant_reference
+                "merchant_reference": merchant_reference,
             }, status=404)
-        
+
         # Get user's profile and wallet
         try:
             profile = Profile.objects.get(user=user)
@@ -407,82 +430,76 @@ def payment_webhook(request):
             logger.error(f"Wallet not found for user: {user.email}")
             return JsonResponse({"message": "Wallet not found"}, status=404)
         
-        # Handle Decimal and Float conversion properly
-        # Convert both to Decimal for precision
-        old_balance = Decimal(str(wallet.balance or 0))
+        # Fee and amounts
         original_amount = Decimal(str(amount))
-        
-        # Calculate 1% fee
-        fee_percentage = Decimal('0.01')  # 1%
-        processing_fee = original_amount * fee_percentage
+        processing_fee = (original_amount * Decimal('0.01')).quantize(Decimal('0.01'))
         amount_after_fee = original_amount - processing_fee
-        
-        new_balance = old_balance + amount_after_fee
-        
-        logger.info(f"Original amount: {float(original_amount)}")
-        logger.info(f"Processing fee (1%): {float(processing_fee)}")
-        logger.info(f"Amount after fee: {float(amount_after_fee)}")
-        
-        # Convert to float for logging/response
-        old_balance_float = float(old_balance)
-        new_balance_float = float(new_balance)
-        amount_after_fee_float = float(amount_after_fee)
-        processing_fee_float = float(processing_fee)
-        
-        logger.info(f"Updating balance from {old_balance_float} to {new_balance_float}")
-        
-        # Update wallet balance with amount after fee
-        Wallet.objects.filter(user=profile).update(balance=new_balance)
-        
-        # Save the transaction in DepositRecord (with original amount and fee info)
-        DepositRecord.objects.create(
-            wallet=wallet,
-            amount=amount_after_fee,  # Amount after fee
-            gateway="BillStack Bank Transfer",
-            status="successful",
-            reference=reference,
-        )
-        
-        # Create transaction record
-        Transaction.objects.create(
-            user=user,
-            detail=f'Bank Transfer from {customer_first_name} {customer_last_name} via {bank_name} (Fee: {processing_fee_float})',
-            network=bank_name,
-            response='Successful',
-            request_id=reference,
-            old_balance=old_balance_float,
-            new_balance=new_balance_float,
-            phone_number='N/A',
-            status='success',
-            amount=amount_after_fee_float,  # Amount after fee
-            type='Deposit',
-        )
 
-        send_push(user, 'Wallet Funded', f'Your wallet has been credited with ₦{amount_after_fee_float:.2f}')
+        # Credit once, atomically. The wallet row is locked so two copies of the
+        # same webhook cannot both credit it, and the deposit record is written in
+        # the SAME transaction as the credit - if anything fails afterwards the
+        # credit is rolled back instead of being repeated on the next retry.
+        with db_transaction.atomic():
+            locked_wallet = Wallet.objects.select_for_update().get(pk=wallet.pk)
 
-        return JsonResponse(
-            {"message": "success", "data": f"Updated {user.email}'s balance to {new_balance}"},
-            status=200,
-        )
-        
-        logger.info(f"Successfully processed BillStack payment: {reference}")
-        
-        # Send a success response
+            deposit, created = DepositRecord.objects.get_or_create(
+                reference=payment_key,
+                defaults={
+                    'wallet': locked_wallet,
+                    'amount': amount_after_fee,
+                    'gateway': 'BillStack Bank Transfer',
+                    'status': 'successful',
+                },
+            )
+            if not created:
+                logger.info(f"Payment {payment_key} already recorded, nothing credited")
+                return JsonResponse({"message": "Transaction already processed"}, status=200)
+
+            old_balance = Decimal(str(locked_wallet.balance or 0))
+            new_balance = old_balance + amount_after_fee
+
+            Wallet.objects.filter(pk=locked_wallet.pk).update(
+                balance=F('balance') + amount_after_fee,
+                total_deposit=Coalesce(F('total_deposit'), Decimal('0')) + amount_after_fee,
+            )
+
+            Transaction.objects.create(
+                user=user,
+                detail=f'Bank Transfer from {customer_first_name} {customer_last_name} via {bank_name} (Fee: {processing_fee})'[:300],
+                network=str(bank_name)[:300],
+                response='Successful',
+                request_id=payment_key,
+                old_balance=old_balance,
+                new_balance=new_balance,
+                phone_number='N/A',
+                status='success',
+                amount=amount_after_fee,
+                type='Deposit',
+            )
+
+        logger.info(f"Credited {user.email} with {amount_after_fee} for payment {payment_key}")
+        send_push(user, 'Wallet Funded', f'Your wallet has been credited with \u20a6{amount_after_fee:,.2f}')
+
         return JsonResponse({
             "message": "success",
-            "data": f"Updated {user.email}'s wallet balance by {amount_after_fee_float} (Original: {float(original_amount)}, Fee: {processing_fee_float})",
-            "reference": reference,
+            "reference": payment_key,
             "original_amount": float(original_amount),
-            "processing_fee": processing_fee_float,
-            "amount_credited": amount_after_fee_float,
-            "new_balance": new_balance_float,
-            "customer_email": customer_email
+            "processing_fee": float(processing_fee),
+            "amount_credited": float(amount_after_fee),
+            "new_balance": float(new_balance),
+            "customer_email": customer_email,
         }, status=200)
-        
+
+
     except json.JSONDecodeError as e:
         logger.error(f"JSON decode error: {str(e)}")
         return JsonResponse({"message": "Invalid JSON payload"}, status=400)
     
+    except IntegrityError:
+        # another copy of the same webhook saved the deposit first
+        logger.info("Duplicate BillStack webhook ignored (reference already saved)")
+        return JsonResponse({"message": "Transaction already processed"}, status=200)
+
     except Exception as e:
         logger.error(f"Unexpected BillStack webhook error: {str(e)}", exc_info=True)
         return JsonResponse({"message": f"An error occurred: {str(e)}"}, status=500)
