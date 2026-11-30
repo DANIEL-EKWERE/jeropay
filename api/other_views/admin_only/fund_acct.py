@@ -243,9 +243,15 @@ from django.views.decorators.http import require_POST
 
 logger = logging.getLogger(__name__)
 
-@require_POST
 @csrf_exempt
 def payment_webhook(request):
+    # BillStack health-checks this URL with a GET. Answer 200 so their dashboard
+    # sees it as healthy; payments are only ever processed on POST.
+    if request.method in ('GET', 'HEAD'):
+        return JsonResponse({"status": "ok", "message": "JeroPay payment webhook is live"}, status=200)
+    if request.method != 'POST':
+        return JsonResponse({"message": "Method not allowed"}, status=405)
+
     try:
         # Log raw request data for debugging
         logger.info("=== BILLSTACK WEBHOOK DEBUG START ===")
@@ -352,10 +358,14 @@ def payment_webhook(request):
             return JsonResponse({"message": f"Invalid data format: {e}"}, status=400)
         
         # One payment = one deposit, however many times BillStack sends it.
-        # The payment reference is the key; older rows may hold the session
-        # reference instead, so every id in the payload is checked.
-        payment_key = str(reference or transaction_ref or wiaxy_ref).strip()
-        known_keys = [str(k).strip() for k in (reference, transaction_ref, wiaxy_ref) if k]
+        # transaction_ref / wiaxy_ref identify the payment. 'reference' (R-...)
+        # identifies the customer's reserved account and is the same on every
+        # deposit they make, so it must never be used as the payment key.
+        known_keys = list(dict.fromkeys(str(k).strip() for k in (transaction_ref, wiaxy_ref) if k and str(k).strip()))
+        if not known_keys:
+            logger.error(f"Payment on account reference {reference} has no transaction_ref/wiaxy_ref; not crediting")
+            return JsonResponse({"message": "Missing transaction reference"}, status=400)
+        payment_key = known_keys[0]
         if DepositRecord.objects.filter(reference__in=known_keys).exists():
             logger.info(f"Payment {payment_key} already processed, ignoring repeat webhook")
             return JsonResponse({"message": "Transaction already processed"}, status=200)
