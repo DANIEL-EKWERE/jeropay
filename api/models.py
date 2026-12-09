@@ -204,7 +204,8 @@ class Data(SharedInfo):
     # user = models.ForeignKey(Profile, on_delete=models.CASCADE, blank=True,null=True)
     network = models.CharField(max_length=30,choices=networks_in_ng)
     plan_type = models.CharField(max_length=20, choices=plan_types)
-    bandwidth = models.CharField(max_length=15, choices=data_plans)
+    # free text: data_plans is only offered as suggestions in the admin
+    bandwidth = models.CharField(max_length=30)
     network_id = models.CharField(max_length=3, default='')
     price_desc = models.CharField(max_length=100, default='')
     data_plan_id = models.CharField(max_length=3, default='')

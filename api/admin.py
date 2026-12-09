@@ -1,3 +1,6 @@
+import logging
+
+from django import forms
 from django.contrib import admin
 from django.utils.html import format_html, format_html_join
 from django.conf import settings
@@ -35,7 +38,10 @@ from .models import (
     EmailUnsubscribe,
     NetworkStatus,
 )
+from api.networks import data_plans
 from api.transaction_admin import TransactionMonitorAdmin
+
+logger = logging.getLogger(__name__)
 
 
 # ── Overview on the admin home page ──────────────────────────────────────────
@@ -131,8 +137,23 @@ class AdminCableSubscription(admin.ModelAdmin):
     list_editable = ['provider', 'plan_id']
 
 
+class BandwidthInput(forms.TextInput):
+    """Text box that suggests the usual sizes but accepts any custom value."""
+
+    def render(self, name, value, attrs=None, renderer=None):
+        list_id = f'{name}_options'
+        attrs = {**(attrs or {}), 'list': list_id, 'placeholder': 'e.g. 1GB or 2.5GB (30 days)'}
+        options = format_html_join('', '<option value="{}">', ((size,) for size, _ in data_plans))
+        return format_html('{}<datalist id="{}">{}</datalist>', super().render(name, value, attrs, renderer), list_id, options)
+
+
 @admin.register(Data)
 class AdminData(admin.ModelAdmin):
+    def formfield_for_dbfield(self, db_field, request, **kwargs):
+        if db_field.name == 'bandwidth':
+            kwargs['widget'] = BandwidthInput
+        return super().formfield_for_dbfield(db_field, request, **kwargs)
+
     list_display = ['plan_switch', 'network', 'network_id', 'plan_type', 'bandwidth', 'amount', 'reseller_amount', 'price_desc', 'is_active']
     list_display_links = ['plan_switch']
     list_filter = ('network', 'plan_type', 'is_active')
@@ -689,13 +710,17 @@ def network_switch_view(request):
         return HttpResponseNotAllowed(['POST'])
     if not request.user.has_perm('api.change_networkstatus'):
         raise PermissionDenied
-    from api.network_control import ensure_network_rows
+    from api.network_control import ensure_network_rows, normalize_network
     ensure_network_rows()
-    network = request.POST.get('network', '')
+    posted = request.POST.get('network', '')
+    network = normalize_network(posted)
     enabled = request.POST.get('enabled') == '1'
+    # accept 'Airtel' / ' 9mobile ' as well as the code; purchases check the row stored under the exact code
     status = NetworkStatus.objects.filter(network=network).first()
     if status is None:
-        messages.error(request, 'Unknown network.')
+        known = ', '.join(repr(s) for s in NetworkStatus.objects.values_list('network', flat=True))
+        logger.error('Network switch: no row for %r (normalized %r); rows: %s', posted, network, known)
+        messages.error(request, f'Unknown network {posted!r}. Saved networks: {known or "none"}.')
     else:
         status.is_enabled = enabled
         status.updated_by = request.user
